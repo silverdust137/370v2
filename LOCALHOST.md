@@ -80,7 +80,7 @@ Open three terminals in `370v2/`.
 ### Terminal 1: Start local MySQL
 
 ```bat
-start_local_mysql.bat
+./start_local_mysql.bat
 ```
 
 What this script does on first run:
@@ -141,7 +141,7 @@ Frontend URL:
 After the first setup, the usual order is:
 
 ```bat
-start_local_mysql.bat
+./start_local_mysql.bat
 cd backend && python -m uvicorn main:app --port 8000 --reload
 cd frontend && npm run dev
 ```
