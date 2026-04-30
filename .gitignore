@@ -8,3 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local developer state
+.local/
+backend/.env
