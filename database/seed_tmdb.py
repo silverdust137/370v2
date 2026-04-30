@@ -4,36 +4,45 @@ seed_tmdb.py
 Cold-start seeder for the MediaHive database.
 
 Sources:
-  - TMDB API  (movies + TV series)  → https://developer.themoviedb.org/docs
-  - Jikan API (MyAnimeList anime)   → https://jikan.moe  (no API key needed)
+  - TMDB API  (movies + TV series) -> https://developer.themoviedb.org/docs
+  - Jikan API (MyAnimeList anime)  -> https://jikan.moe  (no API key needed)
 
 Usage:
-  1. pip install requests mysql-connector-python python-dotenv
-  2. Copy .env.example to .env and fill in your credentials.
-  3. python seed_tmdb.py
+  1. pip install requests python-dotenv
+  2. Copy backend/.env.example to backend/.env and fill in your DB credentials.
+  3. Optional: set TMDB_API_KEY to include movies and TV series.
+  4. python database/seed_tmdb.py
 
-Environment variables (.env):
+Environment variables:
   TMDB_API_KEY=your_tmdb_v3_api_key
-  DB_HOST=localhost
-  DB_PORT=3306
+  DB_HOST=127.0.0.1
+  DB_PORT=3307
   DB_NAME=mediahive
-  DB_USER=root
-  DB_PASSWORD=your_password
+  DB_USER=mediahive_app
+  DB_PASSWORD=MediaHiveApp!2026
+  MOVIE_PAGES=10
+  TV_PAGES=10
+  ANIME_PAGES=10
 """
 
-import os
-import uuid
-import time
-import logging
-from datetime import datetime
+from __future__ import annotations
 
+import logging
+import os
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import pymysql
 import requests
-import mysql.connector
 from dotenv import load_dotenv
 
+BASE_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BASE_DIR / "backend" / ".env")
 load_dotenv()
 
-# ── logging ────────────────────────────────────────────────────────────────
+# logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
@@ -41,28 +50,28 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-# ── configuration ──────────────────────────────────────────────────────────
-TMDB_API_KEY  = os.getenv("TMDB_API_KEY", "")
+# configuration
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 
 DB_CONFIG = {
-    "host":     os.getenv("DB_HOST",     "localhost"),
-    "port":     int(os.getenv("DB_PORT", "3306")),
-    "database": os.getenv("DB_NAME",     "mediahive"),
-    "user":     os.getenv("DB_USER",     "root"),
+    "host": os.getenv("DB_HOST", "127.0.0.1"),
+    "port": int(os.getenv("DB_PORT", "3307")),
+    "database": os.getenv("DB_NAME", "mediahive"),
+    "user": os.getenv("DB_USER", "mediahive_app"),
     "password": os.getenv("DB_PASSWORD", ""),
-    "charset":  "utf8mb4",
+    "charset": "utf8mb4",
+    "cursorclass": pymysql.cursors.Cursor,
+    "autocommit": False,
 }
 
-# How many pages to fetch per category (20 items / page)
-MOVIE_PAGES   = 10   # → up to 200 movies
-TV_PAGES      = 10   # → up to 200 TV series
-ANIME_PAGES   = 10   # → up to 250 anime  (Jikan returns 25/page)
+# How many pages to fetch per category (20 items / page for TMDB, 25 for Jikan)
+MOVIE_PAGES = int(os.getenv("MOVIE_PAGES", "10"))
+TV_PAGES = int(os.getenv("TV_PAGES", "10"))
+ANIME_PAGES = int(os.getenv("ANIME_PAGES", "10"))
 
-TMDB_GENRE_MAP: dict[int, str] = {}   # populated at runtime
+TMDB_GENRE_MAP: dict[int, str] = {}
 
-
-# ── helpers ────────────────────────────────────────────────────────────────
 
 def tmdb_get(endpoint: str, params: dict | None = None) -> dict:
     """GET request to TMDB with automatic retry on rate-limit."""
@@ -71,11 +80,11 @@ def tmdb_get(endpoint: str, params: dict | None = None) -> dict:
     if params:
         base_params.update(params)
 
-    for attempt in range(3):
+    for _ in range(3):
         resp = requests.get(url, params=base_params, timeout=10)
         if resp.status_code == 429:
             wait = int(resp.headers.get("Retry-After", 5))
-            log.warning("TMDB rate-limit hit — waiting %ds", wait)
+            log.warning("TMDB rate-limit hit, waiting %ds", wait)
             time.sleep(wait)
             continue
         resp.raise_for_status()
@@ -87,14 +96,14 @@ def tmdb_get(endpoint: str, params: dict | None = None) -> dict:
 def jikan_get(endpoint: str, params: dict | None = None) -> dict:
     """GET request to Jikan (MAL) with polite rate-limiting."""
     url = f"https://api.jikan.moe/v4{endpoint}"
-    for attempt in range(3):
+    for _ in range(3):
         resp = requests.get(url, params=params, timeout=10)
         if resp.status_code == 429:
-            log.warning("Jikan rate-limit — waiting 2s")
+            log.warning("Jikan rate-limit hit, waiting 2s")
             time.sleep(2)
             continue
         resp.raise_for_status()
-        time.sleep(0.4)   # Jikan recommends ≥ 3 req/s ceiling
+        time.sleep(0.4)
         return resp.json()
 
     raise RuntimeError(f"Jikan request failed after retries: {endpoint}")
@@ -109,12 +118,9 @@ def parse_date(date_str: str | None) -> str | None:
         return None
 
 
-# ── database layer ─────────────────────────────────────────────────────────
-
 class DB:
     def __init__(self):
-        self.conn = mysql.connector.connect(**DB_CONFIG)
-        self.conn.autocommit = False
+        self.conn = pymysql.connect(**DB_CONFIG)
         self.cur = self.conn.cursor()
 
     def commit(self):
@@ -124,7 +130,6 @@ class DB:
         self.cur.close()
         self.conn.close()
 
-    # ── media_content ──────────────────────────────────────────────────────
     def upsert_media_content(
         self,
         media_id: str,
@@ -146,7 +151,6 @@ class DB:
             (media_id, title, release_date, synopsis, poster_url),
         )
 
-    # ── movie ──────────────────────────────────────────────────────────────
     def upsert_movie(
         self,
         media_id: str,
@@ -164,7 +168,6 @@ class DB:
             (media_id, runtime, box_office),
         )
 
-    # ── tv_series ──────────────────────────────────────────────────────────
     def upsert_tv_series(
         self,
         media_id: str,
@@ -182,7 +185,6 @@ class DB:
             (media_id, total_seasons, status),
         )
 
-    # ── anime ──────────────────────────────────────────────────────────────
     def upsert_anime(
         self,
         media_id: str,
@@ -200,7 +202,6 @@ class DB:
             (media_id, source_material, total_episodes),
         )
 
-    # ── genres ─────────────────────────────────────────────────────────────
     def insert_genres(self, media_id: str, genres: list[str]) -> None:
         for genre in genres:
             self.cur.execute(
@@ -212,18 +213,14 @@ class DB:
             )
 
 
-# ── fetch genre map ────────────────────────────────────────────────────────
-
 def load_tmdb_genres() -> None:
-    log.info("Loading TMDB genre list …")
+    log.info("Loading TMDB genre list...")
     for media_type in ("movie", "tv"):
         data = tmdb_get(f"/genre/{media_type}/list")
-        for g in data.get("genres", []):
-            TMDB_GENRE_MAP[g["id"]] = g["name"]
-    log.info("Loaded %d genres", len(TMDB_GENRE_MAP))
+        for genre in data.get("genres", []):
+            TMDB_GENRE_MAP[genre["id"]] = genre["name"]
+    log.info("Loaded %d TMDB genres", len(TMDB_GENRE_MAP))
 
-
-# ── movies ─────────────────────────────────────────────────────────────────
 
 def seed_movies(db: DB) -> None:
     log.info("=== Seeding MOVIES ===")
@@ -232,29 +229,28 @@ def seed_movies(db: DB) -> None:
     for page in range(1, MOVIE_PAGES + 1):
         data = tmdb_get("/movie/popular", {"page": page})
         results = data.get("results", [])
-        log.info("  Page %d/%d — %d items", page, MOVIE_PAGES, len(results))
+        log.info("  Page %d/%d - %d items", page, MOVIE_PAGES, len(results))
 
         for item in results:
-            tmdb_id   = item["id"]
-            media_id  = str(uuid.uuid5(uuid.NAMESPACE_URL, f"tmdb:movie:{tmdb_id}"))
+            tmdb_id = item["id"]
+            media_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"tmdb:movie:{tmdb_id}"))
 
-            # Fetch full details for runtime + revenue
             try:
                 detail = tmdb_get(f"/movie/{tmdb_id}")
             except Exception as exc:
                 log.warning("    Skipping movie %s: %s", tmdb_id, exc)
                 continue
 
-            title       = detail.get("title") or item.get("title", "Unknown")
+            title = detail.get("title") or item.get("title", "Unknown")
             release_date = parse_date(detail.get("release_date"))
-            synopsis    = detail.get("overview") or None
-            runtime     = detail.get("runtime") or None
-            box_office  = detail.get("revenue") or None
+            synopsis = detail.get("overview") or None
+            runtime = detail.get("runtime") or None
+            box_office = detail.get("revenue") or None
             poster_path = detail.get("poster_path") or item.get("poster_path")
-            poster_url  = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
+            poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
             genre_names = [
-                TMDB_GENRE_MAP.get(g["id"], g["name"])
-                for g in detail.get("genres", [])
+                TMDB_GENRE_MAP.get(genre["id"], genre["name"])
+                for genre in detail.get("genres", [])
             ]
 
             db.upsert_media_content(media_id, title, release_date, synopsis, poster_url)
@@ -268,8 +264,6 @@ def seed_movies(db: DB) -> None:
     log.info("Movies seeded: %d", total)
 
 
-# ── TV series ───────────────────────────────────────────────────────────────
-
 def seed_tv_series(db: DB) -> None:
     log.info("=== Seeding TV SERIES ===")
     total = 0
@@ -277,10 +271,10 @@ def seed_tv_series(db: DB) -> None:
     for page in range(1, TV_PAGES + 1):
         data = tmdb_get("/tv/popular", {"page": page})
         results = data.get("results", [])
-        log.info("  Page %d/%d — %d items", page, TV_PAGES, len(results))
+        log.info("  Page %d/%d - %d items", page, TV_PAGES, len(results))
 
         for item in results:
-            tmdb_id  = item["id"]
+            tmdb_id = item["id"]
             media_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"tmdb:tv:{tmdb_id}"))
 
             try:
@@ -289,16 +283,16 @@ def seed_tv_series(db: DB) -> None:
                 log.warning("    Skipping TV %s: %s", tmdb_id, exc)
                 continue
 
-            title         = detail.get("name") or item.get("name", "Unknown")
-            release_date  = parse_date(detail.get("first_air_date"))
-            synopsis      = detail.get("overview") or None
+            title = detail.get("name") or item.get("name", "Unknown")
+            release_date = parse_date(detail.get("first_air_date"))
+            synopsis = detail.get("overview") or None
             total_seasons = detail.get("number_of_seasons") or None
-            status        = detail.get("status") or None
-            poster_path   = detail.get("poster_path") or item.get("poster_path")
-            poster_url    = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
-            genre_names   = [
-                TMDB_GENRE_MAP.get(g["id"], g["name"])
-                for g in detail.get("genres", [])
+            status = detail.get("status") or None
+            poster_path = detail.get("poster_path") or item.get("poster_path")
+            poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
+            genre_names = [
+                TMDB_GENRE_MAP.get(genre["id"], genre["name"])
+                for genre in detail.get("genres", [])
             ]
 
             db.upsert_media_content(media_id, title, release_date, synopsis, poster_url)
@@ -312,16 +306,14 @@ def seed_tv_series(db: DB) -> None:
     log.info("TV series seeded: %d", total)
 
 
-# ── anime (Jikan / MAL) ────────────────────────────────────────────────────
-
 SOURCE_MAP = {
-    "manga":        "Manga",
-    "light_novel":  "Light Novel",
+    "manga": "Manga",
+    "light_novel": "Light Novel",
     "visual_novel": "Visual Novel",
-    "game":         "Game",
-    "original":     "Original",
-    "novel":        "Novel",
-    "other":        "Other",
+    "game": "Game",
+    "original": "Original",
+    "novel": "Novel",
+    "other": "Other",
 }
 
 
@@ -332,22 +324,24 @@ def seed_anime(db: DB) -> None:
     for page in range(1, ANIME_PAGES + 1):
         data = jikan_get("/top/anime", {"page": page, "limit": 25})
         results = data.get("data", [])
-        log.info("  Page %d/%d — %d items", page, ANIME_PAGES, len(results))
+        log.info("  Page %d/%d - %d items", page, ANIME_PAGES, len(results))
 
         for item in results:
-            mal_id   = item["mal_id"]
+            mal_id = item["mal_id"]
             media_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"mal:anime:{mal_id}"))
 
-            title          = item.get("title_english") or item.get("title", "Unknown")
-            release_date   = parse_date(item.get("aired", {}).get("from"))
-            synopsis       = item.get("synopsis") or None
+            title = item.get("title_english") or item.get("title", "Unknown")
+            release_date = parse_date(item.get("aired", {}).get("from"))
+            synopsis = item.get("synopsis") or None
             total_episodes = item.get("episodes") or None
-            source_raw     = (item.get("source") or "").lower()
+            source_raw = (item.get("source") or "").lower()
             source_material = SOURCE_MAP.get(source_raw, source_raw.capitalize() or None)
-            poster_url     = (item.get("images", {}).get("jpg", {}).get("large_image_url")
-                              or item.get("images", {}).get("jpg", {}).get("image_url"))
-            genres         = [g["name"] for g in item.get("genres", [])]
-            genres        += [g["name"] for g in item.get("themes", [])]
+            poster_url = (
+                item.get("images", {}).get("jpg", {}).get("large_image_url")
+                or item.get("images", {}).get("jpg", {}).get("image_url")
+            )
+            genres = [genre["name"] for genre in item.get("genres", [])]
+            genres += [genre["name"] for genre in item.get("themes", [])]
 
             db.upsert_media_content(media_id, title, release_date, synopsis, poster_url)
             db.upsert_anime(media_id, source_material, total_episodes)
@@ -359,26 +353,25 @@ def seed_anime(db: DB) -> None:
     log.info("Anime seeded: %d", total)
 
 
-# ── entry point ────────────────────────────────────────────────────────────
-
 def main() -> None:
-    if not TMDB_API_KEY:
-        raise EnvironmentError(
-            "TMDB_API_KEY is not set. "
-            "Get a free key at https://www.themoviedb.org/settings/api"
-        )
-
-    log.info("Connecting to MySQL …")
+    log.info("Connecting to MySQL at %s:%s...", DB_CONFIG["host"], DB_CONFIG["port"])
     db = DB()
 
     try:
-        load_tmdb_genres()
-        seed_movies(db)
-        seed_tv_series(db)
+        if TMDB_API_KEY:
+            try:
+                load_tmdb_genres()
+                seed_movies(db)
+                seed_tv_series(db)
+            except Exception as exc:
+                log.warning("TMDB seeding failed, skipping movies and TV series: %s", exc)
+        else:
+            log.warning("TMDB_API_KEY is not set, skipping movies and TV series.")
+
         seed_anime(db)
         log.info("Cold-start seeding complete.")
     except Exception:
-        log.exception("Seeding failed — rolling back")
+        log.exception("Seeding failed, rolling back")
         db.conn.rollback()
         raise
     finally:

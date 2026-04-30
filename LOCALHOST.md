@@ -95,6 +95,19 @@ What it does on later runs:
 - Reuses the existing data directory.
 - Restarts the same local database on `127.0.0.1:3307`.
 
+### Optional: seed sample data
+
+Once the local database is running, you can import content data:
+
+```bat
+python database\seed_tmdb.py
+```
+
+Seed behavior:
+- If `TMDB_API_KEY` is set in `backend/.env`, the script imports movies, TV series, and anime.
+- If `TMDB_API_KEY` is blank, the script still imports anime from Jikan.
+- The script reads DB settings from `backend/.env`, so it works with the local MySQL setup on `127.0.0.1:3307`.
+
 ### Terminal 2: Start the backend
 
 ```bat
